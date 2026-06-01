@@ -201,14 +201,15 @@ class WebtoonApi:
     def __getattr__(self, name: str) -> WebtoonApiCall:
         return WebtoonApiCall(self, name)
 
-methods = {
-    "hasAgreedPolicy": "Check if user has agreed",
-    "coinAbuserCheck": "Check if user is blacklisted from using coins",
-    "buyProduct": "In charge of coin purchases, as well as ads and daily passes. Takes productId (\"linewebtoon-WEBTOON-titleNo-episodeNo\"), productSaleUnitId(productId-reward_ad-1 or complete_daily_pass-1), price" ,
-    "getImageSecureToken": "Gets some kind of token, not entirely sure why",
-    "episodeInfoWithLogin": "Fetches episode data. Needs to be purchased (see above) first if applicable.",
-    "acceptInvitation": "Use verification code."
-}
+# Example usage below
+
+# Some api paths you can try
+# hasAgreedPolicy    Check if user has agreed
+# coinAbuserCheck    Check if user is blacklisted from using coins
+# buyProduct    In charge of coin purchases, as well as ads and daily passes. Takes productId ("linewebtoon-WEBTOON-titleNo-episodeNo"), productSaleUnitId(productId-reward_ad-1 or complete_daily_pass-1), price
+# getImageSecureToken     Gets some kind of token, not entirely sure why
+# episodeInfoWithLogin    Fetches episode data. Needs to be purchased (see above) first if applicable.
+# acceptInvitation    Use verification code.
    
 def download_episode(episode, ads_used, dailypass_used):
     if os.path.isdir(episode["episodeTitle"]):
@@ -222,7 +223,7 @@ def download_episode(episode, ads_used, dailypass_used):
     if "productInfo" in episode:
        
         # Needs to be purchased
-        if ads_used < 100: # this can be fetched from the api, but not worth it in this case
+        if ads_used < 100: # this can be fetched from the api, hardcoded here
             api.buyProduct(
                 method="POST",
                 price=0,
@@ -271,7 +272,7 @@ def download_episode(episode, ads_used, dailypass_used):
             with open(f"{title}/image-{image['sortOrder']}.jpg", "wb") as file:
                 file.write(api.get_static_content(image["url"]))
 if __name__ == "__main__":
-
+    # if you use a different method of login, you will have to extract the login token (NEO_SES) from the session and set it directly
     username = ""
     password = ""
     series_no = 1
