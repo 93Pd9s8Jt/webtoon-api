@@ -100,7 +100,7 @@ class WebtoonApi:
         mac = hmac.new(api_key, data, sha1)
         return base64.b64encode(mac.digest()).decode('utf-8').strip()
 
-    def encrypt(session_key, email, password, n_value, e_value):
+    def encrypt(self, session_key, email, password, n_value, e_value):
         message = get_len_char(session_key) + session_key + get_len_char(email) + email + get_len_char(password) + password
         evalue = int(n_value, 16)
         n = int(e_value, 16)
