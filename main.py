@@ -903,9 +903,10 @@ class WebtoonDownloaderApp(ctk.CTk):
             
             img_index = index + 1
             img_filename = f"{img_index:03d}.jpg"
+            img_url = image["url"]
             
             with open(os.path.join(episode_path, img_filename), "wb") as file:
-                file.write(self.api.get_static_content(image["url"]))
+                file.write(self.api.get_static_content(image["url"].split("?type=", 1)[0])) # remove type parameter to improve quality
                 
         sys.stdout.write("\n")
         print(self.t("cap_done"))
