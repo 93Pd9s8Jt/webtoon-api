@@ -136,8 +136,7 @@ class WebtoonApi:
         if method == "GET":
             response = session.get(webtoon_url, params=params, headers=headers)
         elif method == "POST":
-            url_with_params = f"{webtoon_url}&msgpad={params['msgpad']}&md={params['md']}"
-            response = session.post(url_with_params, json=data, headers=headers)
+            response = session.post(webtoon_url, params=params, json=data, headers=headers)
         elif method == "PUT":
             response = session.put(webtoon_url, params=params, json=data, headers=headers)
         elif method == "DELETE":
@@ -166,6 +165,13 @@ class WebtoonApi:
             
         return response_data["message"]["result"]
 
+    def check_coin_abuser(self) -> Tuple[bool, str | None]:
+        """Returns (is_blacklisted, warning_type) for the logged-in account."""
+        response = getattr(self, "coinAbuserCheck.json")(v=1)
+        if not response:
+            return False, None
+        return bool(response.get("coinAbusingBlackList", False)), response.get("coinAbuserWarningType")
+
     def extract_cookie(self, headers: dict, cookie_name: str) -> str:
         cookies = headers.get('set-cookie', '').split('; ')
         for cookie in cookies:
@@ -191,6 +197,10 @@ from tkinter import messagebox
 import re
 import sys
 import threading
+import queue
+import subprocess
+import tempfile
+import uuid
 
 T = {
     "es": {
@@ -210,6 +220,11 @@ T = {
         "email": "Correo Electrónico:",
         "pass": "Contraseña:",
         "enter": "Ingresar",
+        "web_login": "Iniciar sesión con Google / Facebook / Apple / LINE / X",
+        "web_login_wait": "Esperando inicio de sesión en la ventana web...",
+        "web_login_err": "Error en el login web: {}",
+        "web_login_cancel": "Inicio de sesión web cancelado.",
+        "web_login_invalid": "El inicio de sesión web no devolvió una sesión válida (NEO_SES/NEO_CHK).",
         "err_empty": "Completa todos los campos.",
         "err_invalid": "Credenciales inválidas o error de API.",
         "err_login": "Excepción al iniciar sesión.",
@@ -221,6 +236,9 @@ T = {
         "cookie_exp": "Cookies expiradas. Re-iniciando sesión con credenciales guardadas...",
         "conn_as": "Conectado como: {}",
         "err_auto": "Error al auto-loguear: {}",
+        "blacklisted_status": "🚫 Cuenta en Lista Negra",
+        "blacklisted": "🚫 Cuenta bloqueada: lista negra de abuso de monedas ({})",
+        "blacklisted_title": "Cuenta bloqueada",
         "init_login": "Iniciando sesión, por favor espera...",
         "analyzing": "\nAnalizando serie...",
         "no_series": "No se encontró la serie.",
@@ -275,6 +293,11 @@ T = {
         "email": "Email Address:",
         "pass": "Password:",
         "enter": "Enter",
+        "web_login": "Log in with Google / Facebook / Apple / LINE / X",
+        "web_login_wait": "Waiting for login in the web window...",
+        "web_login_err": "Web login error: {}",
+        "web_login_cancel": "Web login cancelled.",
+        "web_login_invalid": "Web login did not return a valid session (NEO_SES/NEO_CHK).",
         "err_empty": "Please fill in all fields.",
         "err_invalid": "Invalid credentials or API error.",
         "err_login": "Exception during login.",
@@ -286,6 +309,9 @@ T = {
         "cookie_exp": "Cookies expired. Re-logging in with saved credentials...",
         "conn_as": "Logged in as: {}",
         "err_auto": "Error during auto-login: {}",
+        "blacklisted_status": "🚫 Account Blacklisted",
+        "blacklisted": "🚫 Account blocked: coin abuse blacklist ({})",
+        "blacklisted_title": "Account Blocked",
         "init_login": "Logging in, please wait...",
         "analyzing": "\nAnalyzing series...",
         "no_series": "Series not found.",
@@ -327,32 +353,24 @@ T = {
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DOWNLOAD_DIR = os.path.join(BASE_DIR, "Download")
-CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
+XDG_CONFIG_DIR = os.path.join(
+    os.environ.get("XDG_CONFIG_HOME", os.path.join(os.path.expanduser("~"), ".config")),
+    "webtoon",
+)
+CONFIG_FILE = os.path.join(XDG_CONFIG_DIR, "config.json")
+LEGACY_CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
 
 ctk.set_appearance_mode("Dark")
 ctk.set_default_color_theme("blue")
 
 class PrintRedirector:
-    def __init__(self, textbox, root):
-        self.textbox = textbox
-        self.root = root
+    """Thread-safe stdout replacement that only enqueues text for the Tk main thread."""
+    def __init__(self, app):
+        self.app = app
 
     def write(self, text):
-        if not text: return
-        self.textbox.configure(state="normal")
-        
-        if text.startswith("\r"):
-            try:
-                self.textbox.delete("end-2c linestart", "end-1c")
-                self.textbox.insert(tk.END, text[1:])
-            except tk.TclError:
-                self.textbox.insert(tk.END, text[1:])
-        else:
-            self.textbox.insert(tk.END, text)
-            
-        self.textbox.see(tk.END)
-        self.textbox.configure(state="disabled")
-        self.root.update_idletasks()
+        if text:
+            self.app._log_queue.put(text)
 
     def flush(self):
         pass
@@ -372,10 +390,61 @@ class WebtoonDownloaderApp(ctk.CTk):
         self.rights_map = {}
         self.coin_balance = -1
         self.current_series_name = "Unknown_Series"
+        self._log_queue = queue.Queue()
+        self._ui_queue = queue.Queue()
+        self._web_login_proc = None
         
         self.lang = "es"
         
         self._build_language_selector()
+
+    def post_ui(self, callback, *args):
+        """Schedule a callable to run on the Tk main thread."""
+        self._ui_queue.put((callback, args))
+
+    def _drain_ui_queue(self):
+        try:
+            while True:
+                text = self._log_queue.get_nowait()
+                self._append_log(text)
+        except queue.Empty:
+            pass
+
+        while True:
+            try:
+                callback, args = self._ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                callback(*args)
+            except tk.TclError:
+                pass
+            except Exception as e:
+                sys.__stderr__.write(f"UI callback error: {e}\n")
+
+        try:
+            if self.winfo_exists():
+                self.after(50, self._drain_ui_queue)
+        except tk.TclError:
+            pass
+
+    def _append_log(self, text):
+        try:
+            self.log_console.configure(state="normal")
+
+            if text.startswith("\r"):
+                try:
+                    self.log_console.delete("end-2c linestart", "end-1c")
+                    self.log_console.insert(tk.END, text[1:])
+                except tk.TclError:
+                    self.log_console.insert(tk.END, text[1:])
+            else:
+                self.log_console.insert(tk.END, text)
+
+            self.log_console.see(tk.END)
+            self.log_console.configure(state="disabled")
+        except tk.TclError:
+            pass
 
     def t(self, key, *args):
         text = T[self.lang].get(key, key)
@@ -401,7 +470,8 @@ class WebtoonDownloaderApp(ctk.CTk):
         self.title(self.t("app_title"))
         self._build_gui()
         
-        sys.stdout = PrintRedirector(self.log_console, self)
+        sys.stdout = PrintRedirector(self)
+        self.after(50, self._drain_ui_queue)
         self.check_auto_login()
 
     def _build_gui(self):
@@ -469,18 +539,33 @@ class WebtoonDownloaderApp(ctk.CTk):
         self.log_console = ctk.CTkTextbox(self.log_frame, height=150, state="normal")
         self.log_console.pack(fill="both", expand=True, padx=5, pady=5)
 
-    def check_auto_login(self):
+    def _config_path(self):
         if os.path.exists(CONFIG_FILE):
+            return CONFIG_FILE
+        if os.path.exists(LEGACY_CONFIG_FILE):
+            return LEGACY_CONFIG_FILE
+        return CONFIG_FILE
+
+    def check_auto_login(self):
+        config_path = self._config_path()
+        if not os.path.exists(config_path):
+            return
+
+        def worker():
             try:
-                with open(CONFIG_FILE, "r") as f:
+                with open(config_path, "r") as f:
                     config = json.load(f)
-                
+
                 self.api.load_session(config.get("neo_ses", ""), config.get("neo_chk", ""), config.get("device_key", ""))
-                
+
                 print(self.t("val_session"))
                 account_data = self.api.getMemberInfo()
                 if account_data is not None:
-                    self.update_status(True, account_data["nickname"])
+                    blacklisted, warning_type = self._check_blacklist()
+                    if blacklisted:
+                        self.post_ui(self._handle_blacklisted, warning_type)
+                    else:
+                        self.post_ui(self.update_status, True, account_data["nickname"])
                 else:
                     print(self.t("cookie_exp"))
                     email = config.get("email")
@@ -489,24 +574,60 @@ class WebtoonDownloaderApp(ctk.CTk):
                         self.api.login(email, password)
                         account_data = self.api.getMemberInfo()
                         if account_data:
-                            self.save_config(email, password)
-                            self.update_status(True, account_data["nickname"])
+                            blacklisted, warning_type = self._check_blacklist()
+                            if blacklisted:
+                                self.post_ui(self._handle_blacklisted, warning_type)
+                            else:
+                                self.save_config(email, password)
+                                self.post_ui(self.update_status, True, account_data["nickname"])
                         else:
-                            self.update_status(False)
+                            self.post_ui(self.update_status, False)
+                    else:
+                        self.post_ui(self.update_status, False)
             except Exception as e:
                 print(self.t("err_auto", str(e)))
-                self.update_status(False)
+                self.post_ui(self.update_status, False)
 
-    def save_config(self, email, password):
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _check_blacklist(self):
+        """Worker-thread helper: returns (is_blacklisted, warning_type)."""
+        try:
+            return self.api.check_coin_abuser()
+        except Exception as e:
+            print(f"Warning: could not check blacklist: {e}")
+            return False, None
+
+    def _handle_blacklisted(self, warning_type=None):
+        """Main-thread handler: block the account and display a warning."""
+        self.is_logged_in = False
+        self.status_indicator.configure(text=self.t("blacklisted_status"), text_color="red")
+        self.login_btn.configure(text=self.t("change_acc"))
+        self.balance_label.configure(text="")
+        warning_type = warning_type or "BLACKLIST"
+        print(self.t("blacklisted", warning_type))
+        messagebox.showwarning(self.t("blacklisted_title"), self.t("blacklisted", warning_type))
+
+    def save_config(self, email=None, password=None):
         config = {
-            "email": email,
-            "password": password,
             "neo_ses": self.api.neo_ses,
             "neo_chk": self.api.neo_chk,
             "device_key": self.api.device_key
         }
-        with open(CONFIG_FILE, "w") as f:
-            json.dump(config, f)
+        if email is not None:
+            config["email"] = email
+        if password is not None:
+            config["password"] = password
+        try:
+            os.makedirs(os.path.dirname(CONFIG_FILE), exist_ok=True)
+            with open(CONFIG_FILE, "w") as f:
+                json.dump(config, f)
+            try:
+                os.chmod(CONFIG_FILE, 0o600)
+            except OSError:
+                pass
+        except OSError as e:
+            print(f"Warning: could not save config: {e}")
 
     def update_status(self, logged_in, username=""):
         self.is_logged_in = logged_in
@@ -524,7 +645,7 @@ class WebtoonDownloaderApp(ctk.CTk):
     def get_coin_balance(self) -> int:
         """Obtiene el balance de monedas de la cuenta. Retorna -1 si falla."""
         try:
-            result = self.coinBalance(v=1)
+            result = self.api.coinBalance(v=1)
             if result and "balance" in result:
                 return result["balance"]["amount"]
         except Exception:
@@ -535,36 +656,69 @@ class WebtoonDownloaderApp(ctk.CTk):
         balance = self.get_coin_balance()
         self.coin_balance = balance
         if balance >= 0:
-            self.after(0, lambda: self.balance_label.configure(text=self.t("coins", balance)))
+            self.post_ui(lambda: self.balance_label.configure(text=self.t("coins", balance)))
         else:
-            self.after(0, lambda: self.balance_label.configure(text=""))
+            self.post_ui(lambda: self.balance_label.configure(text=""))
 
     def open_login_window(self):
         login_win = ctk.CTkToplevel(self)
         login_win.title(self.t("login_btn"))
-        login_win.geometry("300x250")
+        login_win.geometry("360x340")
         login_win.transient(self)
-        login_win.grab_set()
 
         ctk.CTkLabel(login_win, text=self.t("email")).pack(pady=(10, 0))
-        email_entry = ctk.CTkEntry(login_win, width=250)
+        email_entry = ctk.CTkEntry(login_win, width=300)
         email_entry.pack(pady=5)
 
         ctk.CTkLabel(login_win, text=self.t("pass")).pack(pady=(10, 0))
-        pass_entry = ctk.CTkEntry(login_win, width=250, show="*")
+        pass_entry = ctk.CTkEntry(login_win, width=300, show="*")
         pass_entry.pack(pady=5)
+
+        def close_login_window():
+            try:
+                login_win.grab_release()
+            except tk.TclError:
+                pass
+            login_win.destroy()
 
         def do_login():
             email = email_entry.get()
             password = pass_entry.get()
             if not email or not password:
-                messagebox.showerror("Error", self.t("err_empty"))
+                messagebox.showerror("Error", self.t("err_empty"), parent=login_win)
                 return
-            
-            login_win.destroy()
+
+            close_login_window()
             threading.Thread(target=self._process_login, args=(email, password), daemon=True).start()
 
-        ctk.CTkButton(login_win, text=self.t("enter"), command=do_login).pack(pady=20)
+        def do_web_login():
+            close_login_window()
+            threading.Thread(target=self._process_web_login, daemon=True).start()
+
+        enter_btn = ctk.CTkButton(login_win, text=self.t("enter"), command=do_login)
+        enter_btn.pack(pady=(15, 5))
+        ctk.CTkLabel(login_win, text="—", text_color="gray").pack(pady=2)
+        web_login_btn = ctk.CTkButton(
+            login_win, text=self.t("web_login"), command=do_web_login,
+            width=320, fg_color="#4a4a4a", hover_color="#5a5a5a"
+        )
+        web_login_btn.pack(pady=(5, 15))
+        email_entry.bind("<Return>", lambda event: do_login())
+        pass_entry.bind("<Return>", lambda event: do_login())
+
+        # Grab after the window is mapped; grabbing too early can fail on some
+        # Linux/Wayland setups. Also lift/focus so the dialog is not hidden behind
+        # the main window by tiling compositors.
+        def make_modal():
+            try:
+                if login_win.winfo_exists():
+                    login_win.lift()
+                    login_win.focus_force()
+                    login_win.grab_set()
+            except tk.TclError:
+                pass
+
+        login_win.after(50, make_modal)
 
     def _process_login(self, email, password):
         print(self.t("init_login"))
@@ -572,13 +726,151 @@ class WebtoonDownloaderApp(ctk.CTk):
             self.api.login(email, password)
             account_data = self.api.getMemberInfo()
             if account_data:
+                blacklisted, warning_type = self._check_blacklist()
+                if blacklisted:
+                    self.post_ui(self._handle_blacklisted, warning_type)
+                    return
                 self.save_config(email, password)
-                self.after(0, lambda: self.update_status(True, account_data["nickname"]))
+                nickname = account_data["nickname"]
+                self.post_ui(self.update_status, True, nickname)
             else:
-                self.after(0, lambda: messagebox.showerror("Error", self.t("err_invalid")))
+                self.post_ui(messagebox.showerror, "Error", self.t("err_invalid"))
         except Exception as e:
             print(self.t("err_login"))
-            self.after(0, lambda: messagebox.showerror("Error", self.t("err_login")))
+            self.post_ui(messagebox.showerror, "Error", self.t("err_login"))
+
+    def destroy(self):
+        proc = self._web_login_proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        try:
+            super().destroy()
+        except tk.TclError:
+            pass
+
+    def _process_web_login(self):
+        """Worker thread: launch the pywebview helper and validate captured cookies."""
+        print(self.t("web_login_wait"))
+        tmp_dir = tempfile.mkdtemp(prefix="webtoon_login_")
+        result_path = os.path.join(tmp_dir, f"{uuid.uuid4().hex}.json")
+        helper = os.path.join(BASE_DIR, "webview_login.py")
+
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, helper, "--result-file", result_path],
+                cwd=BASE_DIR,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            self._web_login_proc = proc
+            try:
+                _, stderr = proc.communicate(timeout=330)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+                self.post_ui(messagebox.showerror, "Error", self.t("web_login_err", "Timed out"))
+                return
+            finally:
+                self._web_login_proc = None
+
+            if not os.path.exists(result_path):
+                err = (stderr or "").strip() or self.t("web_login_invalid")
+                self.post_ui(messagebox.showerror, "Error", self.t("web_login_err", err))
+                return
+
+            with open(result_path, "r", encoding="utf-8") as f:
+                result = json.load(f)
+
+            if not result.get("ok"):
+                if result.get("cancelled"):
+                    self.post_ui(messagebox.showwarning, "Error", self.t("web_login_cancel"))
+                else:
+                    self.post_ui(
+                        messagebox.showerror,
+                        "Error",
+                        self.t("web_login_err", result.get("error") or self.t("web_login_invalid")),
+                    )
+                return
+
+            neo_ses = str(result.get("neo_ses", "")).strip().strip('"')
+            neo_chk = str(result.get("neo_chk", "")).strip().strip('"')
+            if not neo_ses or not neo_chk:
+                self.post_ui(messagebox.showerror, "Error", self.t("web_login_invalid"))
+                return
+
+            candidate, account_data, blacklisted, warning_type = self._validate_web_session(neo_ses, neo_chk)
+            if candidate is None or not account_data:
+                self.post_ui(messagebox.showerror, "Error", self.t("web_login_invalid"))
+                return
+            if blacklisted:
+                self.post_ui(self._handle_blacklisted, warning_type)
+                return
+            self.post_ui(self._finish_web_login, candidate, account_data)
+        except Exception as e:
+            print(self.t("web_login_err", str(e)))
+            self.post_ui(messagebox.showerror, "Error", self.t("web_login_err", str(e)))
+        finally:
+            try:
+                if os.path.exists(result_path):
+                    os.remove(result_path)
+                os.rmdir(tmp_dir)
+            except OSError:
+                pass
+
+    def _validate_web_session(self, neo_ses, neo_chk):
+        """Worker-thread helper: validate web cookies against the Webtoon API."""
+        candidate = WebtoonApi()
+        candidate.device_key = self.api.device_key
+        candidate.load_session(neo_ses, neo_chk, candidate.device_key)
+
+        account_data = None
+        try:
+            account_data = candidate.getMemberInfo()
+        except Exception:
+            account_data = None
+
+        if not account_data:
+            # The browser's NEO_CHK may be tied to a different device key. Try
+            # registering our device key with the captured NEO_SES session.
+            try:
+                response = candidate.setDeviceInfo(
+                    return_cookies=True,
+                    deviceKey=candidate.device_key,
+                    appType="LINEWEBTOON",
+                    pushToken=push_token,
+                    pushCode="FCMV1",
+                    serviceZone="GLOBAL",
+                    v=1,
+                    language="en",
+                    locale="en",
+                    platform="APP_ANDROID",
+                )
+                new_chk = candidate.extract_cookie(response["headers"], "NEO_CHK")
+                if new_chk:
+                    candidate.neo_chk = new_chk
+                    account_data = candidate.getMemberInfo()
+            except Exception as e:
+                print(f"Warning: could not refresh NEO_CHK: {e}")
+
+        if not account_data:
+            return None, None, False, None
+
+        blacklisted, warning_type = False, None
+        try:
+            blacklisted, warning_type = candidate.check_coin_abuser()
+        except Exception as e:
+            print(f"Warning: could not check blacklist: {e}")
+
+        return candidate, account_data, blacklisted, warning_type
+
+    def _finish_web_login(self, candidate, account_data):
+        self.api = candidate
+        self.save_config()
+        self.update_status(True, account_data["nickname"])
 
     def get_series_no(self):
         val = self.url_entry.get().strip()
@@ -614,7 +906,7 @@ class WebtoonDownloaderApp(ctk.CTk):
             title_info = self.api.titleInfo(titleNo=series_no)
             if not title_info:
                 print(self.t("no_series"))
-                self.after(0, lambda: self.analyze_btn.configure(state="normal"))
+                self.post_ui(lambda: self.analyze_btn.configure(state="normal"))
                 return
                 
             total_episodes = title_info["titleInfo"]["totalEpisodeCount"]
@@ -663,12 +955,12 @@ class WebtoonDownloaderApp(ctk.CTk):
                         })
 
             self.episodes_data = sorted(public_episodes + premium_episodes, key=lambda e: e["episodeNo"], reverse=True)
-            self.after(0, self._render_checkboxes)
+            self.post_ui(self._render_checkboxes)
             
         except Exception as e:
             print(f"Error: {e}")
         finally:
-            self.after(0, lambda: self.analyze_btn.configure(state="normal"))
+            self.post_ui(lambda: self.analyze_btn.configure(state="normal"))
 
     def _render_checkboxes(self):
         for ep in self.episodes_data:
@@ -783,12 +1075,12 @@ class WebtoonDownloaderApp(ctk.CTk):
             
             time.sleep(1.5)
 
-        self.after(0, lambda: self.balance_label.configure(text=self.t("coins", self.coin_balance) if self.coin_balance >= 0 else ""))
+        self.post_ui(lambda: self.balance_label.configure(text=self.t("coins", self.coin_balance) if self.coin_balance >= 0 else ""))
         print(self.t("dl_done"))
-        self.after(0, lambda: self.download_btn.configure(state="normal"))
+        self.post_ui(lambda: self.download_btn.configure(state="normal"))
         
         print(self.t("refreshing_list"))
-        self.after(1000, self.start_analysis_thread)
+        self.post_ui(lambda: self.after(1000, self.start_analysis_thread))
 
     def _download_single_episode(self, series_no, episode, right_info, ads_used, dailypass_used, coin_balance, series_dir, BUY_EPISODES=True):
         episode_number = episode["episodeNo"]
@@ -867,7 +1159,7 @@ class WebtoonDownloaderApp(ctk.CTk):
                 )
                 coin_balance = max(0, coin_balance - price)
                 _bal = coin_balance
-                self.after(0, lambda b=_bal: self.balance_label.configure(text=self.t("coins", b)))
+                self.post_ui(lambda b=_bal: self.balance_label.configure(text=self.t("coins", b)))
                 print(self.t("bought"))
 
             else:
