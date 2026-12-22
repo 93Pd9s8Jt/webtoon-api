@@ -7,5 +7,6 @@ requires-python = ">=3.14"
 dependencies = [
     "customtkinter>=5.2.2",
     "pycryptodome>=3.23.0",
+    "pywebview>=5.0",
     "requests>=2.32.5",
 ]
